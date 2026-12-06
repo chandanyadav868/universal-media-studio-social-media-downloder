@@ -1,4 +1,4 @@
-import { getYtDlpPath, getFfmpegPath, sanitizeMediaUrl } from "./platforms/baseHandler.js";
+import { getYtDlpPath, getFfmpegPath, sanitizeMediaUrl, normalizeYoutubeUrl } from "./platforms/baseHandler.js";
 import { getPlatformHandler, getSupportedPlatformEngines } from "./platforms/platformManager.js";
 import { logActivity } from "./telemetryService.js";
 
@@ -45,12 +45,9 @@ export async function inspectMediaUrl(rawUrl) {
  */
 export async function streamMediaDirect(url, formatSelector, mediaType, title, res) {
   const startTime = Date.now();
-  let cleanUrl = sanitizeMediaUrl(url);
-
-  // Normalize YouTube Shorts URLs to canonical watch URL
-  cleanUrl = cleanUrl.replace(/youtube\.com\/shorts\/([a-zA-Z0-9_-]+)/, "youtube.com/watch?v=$1");
-
-  const handler = getPlatformHandler(cleanUrl);
+  const sanitized = sanitizeMediaUrl(url);
+  const handler = getPlatformHandler(sanitized);
+  const cleanUrl = handler.name === "YouTube" ? normalizeYoutubeUrl(sanitized) : sanitized;
   const ytdlp = getYtDlpPath();
   const ffmpeg = getFfmpegPath();
 

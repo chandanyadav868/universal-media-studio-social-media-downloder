@@ -1,7 +1,7 @@
 ﻿import fs from "fs";
 import path from "path";
 import { execFile, spawn } from "child_process";
-import { formatDuration, sanitizeMediaUrl } from "./baseHandler.js";
+import { formatDuration, normalizeYoutubeUrl } from "./baseHandler.js";
 
 /**
  * YouTube & YouTube Shorts Clean Authenticated Handler
@@ -84,8 +84,9 @@ export const youtubeHandler = {
   _getStrategies() {
     const cookiesPath = getCookiesPath();
     const hasCookies = cookiesPath && fs.existsSync(cookiesPath);
-    const authCommon = hasCookies ? ["--force-ipv4", "--cookies", cookiesPath] : ["--force-ipv4"];
-    const directCommon = ["--force-ipv4"];
+    const ejsArgs = ["--force-ipv4", "--js-runtimes", "deno", "--js-runtimes", "node", "--remote-components", "ejs:github"];
+    const directCommon = [...ejsArgs];
+    const authCommon = hasCookies ? [...ejsArgs, "--cookies", cookiesPath] : [...ejsArgs];
 
     const list = [];
 
@@ -94,6 +95,10 @@ export const youtubeHandler = {
       {
         name: "Direct Extraction (Default / VisionOS)",
         args: [...directCommon],
+      },
+      {
+        name: "Direct Extraction (iOS Client - No Cookies)",
+        args: [...directCommon, "--extractor-args", "youtube:player_client=ios,mweb"],
       },
       {
         name: "Direct Extraction (Android Client)",
@@ -105,7 +110,7 @@ export const youtubeHandler = {
       }
     );
 
-    // 2. Authenticated Strategies (for age-restricted or private videos requiring login)
+    // 2. Authenticated Strategies (for age-restricted or datacenter-blocked videos; ios is omitted since it rejects cookies)
     if (hasCookies) {
       list.push(
         {
@@ -119,10 +124,6 @@ export const youtubeHandler = {
         {
           name: "Authenticated Session (TV Client)",
           args: [...authCommon, "--extractor-args", "youtube:player_client=tv"],
-        },
-        {
-          name: "Authenticated Session (iOS Client)",
-          args: [...authCommon, "--extractor-args", "youtube:player_client=ios,mweb"],
         }
       );
     }
@@ -260,11 +261,11 @@ export const youtubeHandler = {
   async inspect(rawUrl, ytdlpPath) {
     await logEnvironmentReport(ytdlpPath);
 
-    const cleanUrl = sanitizeMediaUrl(rawUrl);
+    const cleanUrl = normalizeYoutubeUrl(rawUrl);
     const strategies = this._getStrategies();
-    log(`Inspecting ${cleanUrl} (${strategies.length} authenticated strategies)`);
+    log(`Inspecting ${cleanUrl} (${strategies.length} strategies)`);
 
-    let lastError = null;
+    const errors = [];
     for (let i = 0; i < strategies.length; i++) {
       const strategy = strategies[i];
       const label = `[${i + 1}/${strategies.length}]`;
@@ -273,20 +274,24 @@ export const youtubeHandler = {
         this._lastSuccessfulStrategy = strategy;
         return result;
       } catch (err) {
-        lastError = err;
         const msg = err.message || "";
+        errors.push(`${strategy.name}: ${msg}`);
         if (msg.includes("Private video") || msg.includes("Video unavailable") || msg.includes("This video is unavailable")) {
           throw err;
         }
       }
     }
 
-    throw new Error(`Failed to inspect YouTube video: ${lastError?.message || "unknown error"}`);
+    // Prefer surfacing actionable root-cause errors (bot check / reload / age) over generic format errors
+    const primaryError =
+      errors.find((e) => /reload|sign in|bot|age|EJS/i.test(e)) ||
+      errors[errors.length - 1] ||
+      "unknown error";
+    throw new Error(`Failed to inspect YouTube video: ${primaryError}`);
   },
 
   startStream({ url, formatSelector, mediaType, ffmpegPath, ytdlpPath, res, onCompleted, onError }) {
-    let cleanUrl = sanitizeMediaUrl(url);
-    cleanUrl = cleanUrl.replace(/youtube\.com\/shorts\/([a-zA-Z0-9_-]+)/, "youtube.com/watch?v=$1");
+    const cleanUrl = normalizeYoutubeUrl(url);
 
     const isAudio = mediaType === "audio" && !(formatSelector && (formatSelector.includes("+") || formatSelector === "hd" || formatSelector === "sd"));
     const cookiesPath = getCookiesPath();

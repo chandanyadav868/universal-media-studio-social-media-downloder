@@ -1,5 +1,11 @@
-import { execFile, spawn } from "child_process";
-import { formatDuration, sanitizeMediaUrl } from "./baseHandler.js";
+import { execFile } from "child_process";
+import {
+  formatDuration,
+  sanitizeMediaUrl,
+  streamYtDlpDirect,
+  streamYtDlpViaFfmpeg,
+  MP3_FFMPEG_ARGS,
+} from "./baseHandler.js";
 
 /**
  * TikTok Modular Handler
@@ -85,59 +91,31 @@ export const tiktokHandler = {
     });
   },
 
-  startStream({ url, formatSelector, mediaType, ffmpegPath, ytdlpPath, res }) {
+  startStream({ url, formatSelector, mediaType, ffmpegPath, ytdlpPath, res, onCompleted, onError }) {
+    const cleanUrl = sanitizeMediaUrl(url);
     const isAudio = mediaType === "audio";
 
     if (isAudio) {
-      const ytdlpArgs = ["--js-runtimes", "node", "-f", "bestaudio/best", "-o", "-", url];
-      const ffmpegArgs = ["-i", "pipe:0", "-vn", "-c:a", "libmp3lame", "-q:a", "2", "-f", "mp3", "pipe:1"];
-
-      const ytdlpProc = spawn(ytdlpPath, ytdlpArgs);
-      const ffmpegProc = spawn(ffmpegPath, ffmpegArgs);
-
-      ytdlpProc.stdout.pipe(ffmpegProc.stdin);
-      ffmpegProc.stdout.pipe(res);
-
-      ytdlpProc.on("error", (e) => console.error("[TikTokHandler] yt-dlp error:", e));
-      ffmpegProc.on("error", (e) => console.error("[TikTokHandler] ffmpeg error:", e));
-
-      ffmpegProc.on("close", (code) => {
-        console.log(`[TikTokHandler] Audio stream finished with code ${code}`);
-        res.end();
+      return streamYtDlpViaFfmpeg({
+        ytdlpPath,
+        ytdlpArgs: ["--js-runtimes", "node", "-f", "bestaudio/best", "-o", "-", cleanUrl],
+        ffmpegPath,
+        ffmpegArgs: MP3_FFMPEG_ARGS,
+        res,
+        onCompleted,
+        onError,
+        label: "TikTokAudio",
       });
-
-      return {
-        cleanup() {
-          try {
-            ytdlpProc.kill("SIGKILL");
-            ffmpegProc.kill("SIGKILL");
-          } catch (e) {}
-        }
-      };
     }
 
     const effectiveFormat = formatSelector || "best";
-    const args = ["--js-runtimes", "node", "-f", effectiveFormat, "-o", "-", url];
-
-    const streamerProcess = spawn(ytdlpPath, args);
-    streamerProcess.stdout.pipe(res);
-
-    streamerProcess.on("error", (err) => {
-      console.error("[TikTokHandler] Stream error:", err);
-      if (!res.headersSent) res.status(500).send("Stream error");
+    return streamYtDlpDirect({
+      ytdlpPath,
+      ytdlpArgs: ["--js-runtimes", "node", "-f", effectiveFormat, "-o", "-", cleanUrl],
+      res,
+      onCompleted,
+      onError,
+      label: "TikTokVideo",
     });
-
-    streamerProcess.on("close", (code) => {
-      console.log(`[TikTokHandler] Stream finished with code ${code}`);
-      res.end();
-    });
-
-    return {
-      cleanup() {
-        try {
-          streamerProcess.kill("SIGKILL");
-        } catch (e) {}
-      }
-    };
   }
 };

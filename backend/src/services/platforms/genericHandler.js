@@ -1,5 +1,11 @@
-import { execFile, spawn } from "child_process";
-import { formatDuration, sanitizeMediaUrl } from "./baseHandler.js";
+import { execFile } from "child_process";
+import {
+  formatDuration,
+  sanitizeMediaUrl,
+  streamYtDlpViaFfmpeg,
+  MP3_FFMPEG_ARGS,
+  MP4_REMUX_FFMPEG_ARGS,
+} from "./baseHandler.js";
 
 /**
  * Generic Fallback Handler for Reddit, Vimeo, Pinterest, etc.
@@ -84,35 +90,21 @@ export const genericHandler = {
     });
   },
 
-  startStream({ url, formatSelector, mediaType, ffmpegPath, ytdlpPath, res }) {
+  startStream({ url, formatSelector, mediaType, ffmpegPath, ytdlpPath, res, onCompleted, onError }) {
+    const cleanUrl = sanitizeMediaUrl(url);
     const isAudio = mediaType === "audio";
 
     if (isAudio) {
-      const ytdlpArgs = ["--js-runtimes", "node", "-f", "bestaudio/best", "-o", "-", url];
-      const ffmpegArgs = ["-i", "pipe:0", "-vn", "-c:a", "libmp3lame", "-q:a", "2", "-f", "mp3", "pipe:1"];
-
-      const ytdlpProc = spawn(ytdlpPath, ytdlpArgs);
-      const ffmpegProc = spawn(ffmpegPath, ffmpegArgs);
-
-      ytdlpProc.stdout.pipe(ffmpegProc.stdin);
-      ffmpegProc.stdout.pipe(res);
-
-      ytdlpProc.on("error", (e) => console.error("[GenericHandler] yt-dlp error:", e));
-      ffmpegProc.on("error", (e) => console.error("[GenericHandler] ffmpeg error:", e));
-
-      ffmpegProc.on("close", (code) => {
-        console.log(`[GenericHandler] Audio stream finished with code ${code}`);
-        res.end();
+      return streamYtDlpViaFfmpeg({
+        ytdlpPath,
+        ytdlpArgs: ["--js-runtimes", "node", "-f", "bestaudio/best", "-o", "-", cleanUrl],
+        ffmpegPath,
+        ffmpegArgs: MP3_FFMPEG_ARGS,
+        res,
+        onCompleted,
+        onError,
+        label: "GenericAudio",
       });
-
-      return {
-        cleanup() {
-          try {
-            ytdlpProc.kill("SIGKILL");
-            ffmpegProc.kill("SIGKILL");
-          } catch (e) {}
-        }
-      };
     }
 
     const effectiveFormat = formatSelector || "bestvideo[vcodec^=avc]+bestaudio[ext=m4a]/bestvideo+bestaudio/best";
@@ -121,41 +113,18 @@ export const genericHandler = {
       "--ffmpeg-location", ffmpegPath,
       "-f", effectiveFormat,
       "-o", "-",
-      url
+      cleanUrl,
     ];
 
-    const ffmpegArgs = [
-      "-fflags", "+genpts",
-      "-i", "pipe:0",
-      "-c:v", "copy",
-      "-c:a", "aac",
-      "-b:a", "192k",
-      "-f", "mp4",
-      "-movflags", "frag_keyframe+default_base_moof",
-      "pipe:1"
-    ];
-
-    const ytdlpProc = spawn(ytdlpPath, ytdlpArgs);
-    const ffmpegProc = spawn(ffmpegPath, ffmpegArgs);
-
-    ytdlpProc.stdout.pipe(ffmpegProc.stdin);
-    ffmpegProc.stdout.pipe(res);
-
-    ytdlpProc.on("error", (e) => console.error("[GenericHandler] yt-dlp error:", e));
-    ffmpegProc.on("error", (e) => console.error("[GenericHandler] ffmpeg error:", e));
-
-    ffmpegProc.on("close", (code) => {
-      console.log(`[GenericHandler] Stream finished with code ${code}`);
-      res.end();
+    return streamYtDlpViaFfmpeg({
+      ytdlpPath,
+      ytdlpArgs,
+      ffmpegPath,
+      ffmpegArgs: MP4_REMUX_FFMPEG_ARGS,
+      res,
+      onCompleted,
+      onError,
+      label: "GenericVideo",
     });
-
-    return {
-      cleanup() {
-        try {
-          ytdlpProc.kill("SIGKILL");
-          ffmpegProc.kill("SIGKILL");
-        } catch (e) {}
-      }
-    };
   }
 };

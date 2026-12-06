@@ -1,5 +1,11 @@
-import { execFile, spawn } from "child_process";
-import { formatDuration, sanitizeMediaUrl } from "./baseHandler.js";
+import { execFile } from "child_process";
+import {
+  formatDuration,
+  sanitizeMediaUrl,
+  streamYtDlpDirect,
+  streamYtDlpViaFfmpeg,
+  MP3_FFMPEG_ARGS,
+} from "./baseHandler.js";
 
 /**
  * Instagram Modular Handler
@@ -44,7 +50,7 @@ export const instagramHandler = {
 
           // Instagram standard HD progressive format
           formats.push({
-            formatId: "1/best",
+            formatId: "best[ext=mp4][acodec!=none]/1/best",
             resolution: "HD Video (Original Quality)",
             ext: "mp4",
             hasAudio: true,
@@ -93,64 +99,31 @@ export const instagramHandler = {
     });
   },
 
-  startStream({ url, formatSelector, mediaType, ffmpegPath, ytdlpPath, res }) {
+  startStream({ url, formatSelector, mediaType, ffmpegPath, ytdlpPath, res, onCompleted, onError }) {
+    const cleanUrl = sanitizeMediaUrl(url);
     const isAudio = mediaType === "audio";
 
     if (isAudio) {
-      const ytdlpArgs = ["--js-runtimes", "node", "-f", "bestaudio/best", "-o", "-", url];
-      const ffmpegArgs = ["-i", "pipe:0", "-vn", "-c:a", "libmp3lame", "-q:a", "2", "-f", "mp3", "pipe:1"];
-
-      const ytdlpProc = spawn(ytdlpPath, ytdlpArgs);
-      const ffmpegProc = spawn(ffmpegPath, ffmpegArgs);
-
-      ytdlpProc.stdout.pipe(ffmpegProc.stdin);
-      ffmpegProc.stdout.pipe(res);
-
-      ytdlpProc.on("error", (e) => console.error("[InstagramHandler] yt-dlp error:", e));
-      ffmpegProc.on("error", (e) => console.error("[InstagramHandler] ffmpeg error:", e));
-
-      ffmpegProc.on("close", (code) => {
-        console.log(`[InstagramHandler] Audio stream finished with code ${code}`);
-        res.end();
+      return streamYtDlpViaFfmpeg({
+        ytdlpPath,
+        ytdlpArgs: ["--js-runtimes", "node", "-f", "bestaudio/best", "-o", "-", cleanUrl],
+        ffmpegPath,
+        ffmpegArgs: MP3_FFMPEG_ARGS,
+        res,
+        onCompleted,
+        onError,
+        label: "InstagramAudio",
       });
-
-      return {
-        cleanup() {
-          try {
-            ytdlpProc.kill("SIGKILL");
-            ffmpegProc.kill("SIGKILL");
-          } catch (e) {}
-        }
-      };
     }
 
-    // Always stream native progressive MP4 (format 1 / best)
-    const args = [
-      "--js-runtimes", "node",
-      "-f", "1/best",
-      "-o", "-",
-      url
-    ];
-
-    const streamerProcess = spawn(ytdlpPath, args);
-    streamerProcess.stdout.pipe(res);
-
-    streamerProcess.on("error", (err) => {
-      console.error("[InstagramHandler] Stream error:", err);
-      if (!res.headersSent) res.status(500).send("Stream error");
+    const effectiveFormat = formatSelector || "best[ext=mp4][acodec!=none]/1/best";
+    return streamYtDlpDirect({
+      ytdlpPath,
+      ytdlpArgs: ["--js-runtimes", "node", "-f", effectiveFormat, "-o", "-", cleanUrl],
+      res,
+      onCompleted,
+      onError,
+      label: "InstagramVideo",
     });
-
-    streamerProcess.on("close", (code) => {
-      console.log(`[InstagramHandler] Progressive stream finished with code ${code}`);
-      res.end();
-    });
-
-    return {
-      cleanup() {
-        try {
-          streamerProcess.kill("SIGKILL");
-        } catch (e) {}
-      }
-    };
   }
 };
