@@ -3,6 +3,7 @@ import { twitterHandler } from "./twitterHandler.js";
 import { instagramHandler } from "./instagramHandler.js";
 import { facebookHandler } from "./facebookHandler.js";
 import { tiktokHandler } from "./tiktokHandler.js";
+import { redditHandler } from "./redditHandler.js";
 import { genericHandler } from "./genericHandler.js";
 
 /**
@@ -15,6 +16,7 @@ const platformHandlers = [
   instagramHandler,
   facebookHandler,
   tiktokHandler,
+  redditHandler,
   genericHandler // always last as fallback
 ];
 

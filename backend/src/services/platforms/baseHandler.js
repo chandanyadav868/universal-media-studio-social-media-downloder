@@ -1,4 +1,5 @@
 import fs from "fs";
+import axios from "axios";
 import { execSync, spawn } from "child_process";
 import ffmpegPath from "ffmpeg-static";
 
@@ -210,6 +211,99 @@ export function streamYtDlpViaFfmpeg({
   });
 
   return { cleanup };
+}
+
+/**
+ * Runs ffmpeg directly (without yt-dlp) and pipes stdout to HTTP response.
+ */
+export function streamFfmpegDirect({ ffmpegPath: binPath, ffmpegArgs, res, onCompleted, onError, label = "FfmpegDirect" }) {
+  const ffmpegProc = spawn(binPath, ffmpegArgs);
+  let bytesStreamed = 0;
+
+  ffmpegProc.stdout.on("data", (chunk) => {
+    try {
+      if (!res.writableEnded) {
+        bytesStreamed += chunk.length;
+        res.write(chunk);
+      }
+    } catch (err) {
+      console.error(`[${label}] Write error:`, err.message);
+    }
+  });
+
+  ffmpegProc.stdout.on("end", () => {
+    if (!res.writableEnded) res.end();
+    if (bytesStreamed > 0 && typeof onCompleted === "function") onCompleted();
+  });
+
+  ffmpegProc.on("error", (err) => {
+    console.error(`[${label}] ffmpeg error:`, err.message);
+    if (typeof onError === "function") onError(err);
+    if (!res.headersSent) res.status(500).send("Stream error");
+  });
+
+  ffmpegProc.on("close", (code) => {
+    if (code !== 0 && code !== null && bytesStreamed === 0) {
+      const err = new Error(`${label} failed (code ${code})`);
+      if (typeof onError === "function") onError(err);
+    }
+    if (!res.writableEnded) res.end();
+  });
+
+  return {
+    cleanup() {
+      try { ffmpegProc.kill("SIGKILL"); } catch (e) {}
+    },
+  };
+}
+
+/**
+ * Streams a direct CDN MP4/media URL via axios to HTTP response with zero disk writes.
+ */
+export function streamHttpUrlDirect({ url, headers = {}, res, onCompleted, onError, label = "HttpDirect" }) {
+  const controller = new AbortController();
+  let bytesStreamed = 0;
+
+  axios({
+    method: "GET",
+    url,
+    responseType: "stream",
+    signal: controller.signal,
+    headers: {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+      ...headers,
+    },
+    timeout: 30000,
+  })
+    .then((response) => {
+      response.data.on("data", (chunk) => {
+        if (!res.writableEnded) {
+          bytesStreamed += chunk.length;
+          res.write(chunk);
+        }
+      });
+      response.data.on("end", () => {
+        if (!res.writableEnded) res.end();
+        if (bytesStreamed > 0 && typeof onCompleted === "function") onCompleted();
+      });
+      response.data.on("error", (err) => {
+        console.error(`[${label}] Stream error:`, err.message);
+        if (typeof onError === "function") onError(err);
+        if (!res.writableEnded) res.end();
+      });
+    })
+    .catch((err) => {
+      if (err.name === "CanceledError" || err.code === "ERR_CANCELED") return;
+      console.error(`[${label}] Fetch error:`, err.message);
+      if (typeof onError === "function") onError(err);
+      if (!res.headersSent) res.status(500).send("Stream error");
+    });
+
+  return {
+    cleanup() {
+      try { controller.abort(); } catch (e) {}
+    },
+  };
 }
 
 export function formatDuration(seconds) {

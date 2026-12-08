@@ -1,6 +1,7 @@
 import axios from "axios";
-import { spawn, execFile } from "child_process";
+import { execFile } from "child_process";
 import { getYtDlpPath, sanitizeMediaUrl } from "./zeroDiskStreamService.js";
+import { resolveRedditUrl, fetchRedditPostJson, extractRedditPostId } from "./platforms/redditHandler.js";
 
 /**
  * Detect image platform
@@ -484,9 +485,205 @@ export async function inspectMediaImages(rawUrl) {
     throw new Error("Unable to extract Instagram photo. Please ensure the post is public and not restricted.");
   }
 
-  // 5. Facebook Post / Photo
+  // 5. Reddit Post (Single Image & Multi-Image Galleries)
+  if (platform === "reddit") {
+    const resolvedUrl = await resolveRedditUrl(url);
+    try {
+      const post = await fetchRedditPostJson(resolvedUrl);
+      if (post) {
+        const target = post.crosspost_parent_list?.[0] || post;
+        const images = [];
+
+        // A. Reddit Multi-Image Gallery (is_gallery + media_metadata)
+        if (target.is_gallery && target.media_metadata && target.gallery_data?.items) {
+          target.gallery_data.items.forEach((item, idx) => {
+            const meta = target.media_metadata[item.media_id];
+            const rawImg = meta?.s?.u || meta?.s?.gif;
+            if (rawImg) {
+              const cleanImg = rawImg.replace(/&amp;/g, "&");
+              const ext = meta?.m?.includes("png") ? "png" : (meta?.s?.gif ? "gif" : "jpg");
+              images.push({
+                id: `reddit_gal_${idx + 1}`,
+                title: `Reddit Gallery Photo #${idx + 1}`,
+                qualityLabel: `Original Quality (${meta?.s?.x || 1080}×${meta?.s?.y || 1080})`,
+                width: meta?.s?.x || 1080,
+                height: meta?.s?.y || 1080,
+                url: cleanImg,
+                isBest: idx === 0,
+                filename: `reddit_${post.id || "gallery"}_${idx + 1}.${ext}`,
+              });
+            }
+          });
+        }
+
+        // B. Single Direct Image (i.redd.it / i.imgur.com / preview.redd.it)
+        if (images.length === 0) {
+          const directImg = target.url_overridden_by_dest || target.url || "";
+          const previewImg = target.preview?.images?.[0]?.source?.url?.replace(/&amp;/g, "&");
+          const chosenUrl = /\.(jpg|jpeg|png|webp|gif)(\?|$)/i.test(directImg) ? directImg : previewImg;
+          if (chosenUrl && chosenUrl.startsWith("http")) {
+            images.push({
+              id: "reddit_img_1",
+              title: "Reddit Original Image",
+              qualityLabel: "Original Full Resolution",
+              width: target.preview?.images?.[0]?.source?.width || 1080,
+              height: target.preview?.images?.[0]?.source?.height || 1080,
+              url: chosenUrl,
+              isBest: true,
+              filename: `reddit_${post.id || "image"}.jpg`,
+            });
+          }
+        }
+
+        if (images.length > 0) {
+          return {
+            platform: "reddit",
+            type: "post",
+            title: post.title || "Reddit Image Post",
+            author: post.author ? `u/${post.author}` : "Reddit User",
+            originalUrl: resolvedUrl,
+            count: images.length,
+            primaryPreview: images[0].url,
+            images,
+            note: `Extracted ${images.length} full-resolution image(s) from Reddit.`,
+          };
+        }
+      }
+    } catch (err) {
+      console.warn("[RedditImage] JSON/OAuth failed:", err.message);
+    }
+
+    // Fallback via vxreddit / rxddit embed tags
+    const postId = extractRedditPostId(resolvedUrl);
+    if (postId) {
+      for (const mirror of ["https://vxreddit.com", "https://rxddit.com"]) {
+        try {
+          const res = await axios.get(`${mirror}/comments/${postId}`, {
+            headers: { "User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)" },
+            timeout: 8000,
+          });
+          const html = typeof res.data === "string" ? res.data : "";
+          const ogImg = html.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i)?.[1]?.replace(/&amp;/g, "&");
+          if (ogImg && ogImg.startsWith("http") && !ogImg.includes("redditstatic")) {
+            return {
+              platform: "reddit",
+              type: "post",
+              title: html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i)?.[1] || "Reddit Image",
+              author: "Reddit User",
+              originalUrl: resolvedUrl,
+              count: 1,
+              primaryPreview: ogImg,
+              images: [
+                {
+                  id: "reddit_mirror_1",
+                  title: "Reddit Original Image",
+                  qualityLabel: "Full Resolution",
+                  url: ogImg,
+                  isBest: true,
+                  filename: `reddit_${postId}.jpg`,
+                },
+              ],
+              note: "Extracted Reddit image via embed metadata.",
+            };
+          }
+        } catch (e) {}
+      }
+    }
+
+    throw new Error(
+      "Reddit blocked unauthenticated image access (403 / Auth Required). Configure REDDIT_CLIENT_ID & REDDIT_CLIENT_SECRET (free Reddit App) or add backend/reddit_cookies.txt."
+    );
+  }
+
+  // 6. Facebook Post / Multi-Photo Carousel
   if (platform === "facebook") {
     try {
+      const unescapeFb = (s) =>
+        (s || "").replace(/\\\//g, "/").replace(/\\u0026/gi, "&").replace(/\\u0025/gi, "%").replace(/&amp;/g, "&");
+
+      const scoreFbImageResolution = (imgUrl) => {
+        const ctp = imgUrl.match(/ctp=s(\d+)x(\d+)/);
+        if (ctp) return parseInt(ctp[1], 10) * parseInt(ctp[2], 10);
+        const cstp = imgUrl.match(/cstp=mx(\d+)x(\d+)/);
+        if (cstp) return parseInt(cstp[1], 10) * parseInt(cstp[2], 10);
+        return 500000;
+      };
+
+      const extractFbFilenameKey = (imgUrl) => {
+        const m = imgUrl.match(/\/([^/?#]+?\.(?:jpg|jpeg|png|webp))/i);
+        return m ? m[1] : imgUrl.split("?")[0];
+      };
+
+      // Strategy 1: Fetch resolved Facebook page HTML with full Chrome navigation headers (extracts ALL carousel/album photos!)
+      const res = await axios.get(url, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9",
+          "Sec-Fetch-Dest": "document",
+          "Sec-Fetch-Mode": "navigate",
+          "Sec-Fetch-Site": "none",
+          "Sec-Fetch-User": "?1",
+          "Upgrade-Insecure-Requests": "1",
+        },
+        maxRedirects: 6,
+        timeout: 15000,
+      });
+
+      const html = typeof res.data === "string" ? res.data : "";
+      const titleMatch = html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i) || html.match(/<title>([^<]+)<\/title>/i);
+      const postTitle = titleMatch?.[1] && !/^facebook$/i.test(titleMatch[1].trim())
+        ? unescapeFb(titleMatch[1])
+        : "Facebook Post";
+
+      const rawCandidates = [
+        ...html.matchAll(/"(?:viewer_image|photo_image|full_view_image|image)"\s*:\s*\{[^}]*"uri"\s*:\s*"(https:[^"]+scontent[^"]+)"/g),
+      ].map((m) => unescapeFb(m[1]));
+
+      const byAsset = new Map();
+      for (const candidateUrl of rawCandidates) {
+        if (/p50x50|s40x40|p64x64|p32x32|s32x32|cp0|static\.xx\.fbcdn\.net|emoji/i.test(candidateUrl)) {
+          continue;
+        }
+        const key = extractFbFilenameKey(candidateUrl);
+        const existing = byAsset.get(key);
+        const score = scoreFbImageResolution(candidateUrl);
+        if (!existing || score > existing.score) {
+          byAsset.set(key, { url: candidateUrl, score });
+        }
+      }
+
+      if (byAsset.size > 0) {
+        const images = Array.from(byAsset.values()).map((entry, idx) => {
+          const dimMatch = entry.url.match(/ctp=s(\d+)x(\d+)/) || entry.url.match(/cstp=mx(\d+)x(\d+)/);
+          const width = dimMatch ? parseInt(dimMatch[1], 10) : 1200;
+          const height = dimMatch ? parseInt(dimMatch[2], 10) : 1200;
+          return {
+            id: `fb_img_${idx + 1}`,
+            title: byAsset.size > 1 ? `Facebook Photo #${idx + 1} (${width} × ${height})` : "Facebook High-Res Photo",
+            qualityLabel: `${width}×${height} Full Resolution`,
+            width,
+            height,
+            url: entry.url,
+            isBest: idx === 0,
+            filename: `facebook_photo_${idx + 1}.jpg`,
+          };
+        });
+
+        return {
+          platform: "facebook",
+          type: "post",
+          title: postTitle,
+          author: "Facebook",
+          originalUrl: res.request?.res?.responseUrl || url,
+          count: images.length,
+          primaryPreview: images[0].url,
+          images,
+          note: `Extracted ${images.length} full-resolution photo(s) from Facebook post.`,
+        };
+      }
+
+      // Strategy 2: yt-dlp thumbnail fallback
       const ytdlp = getYtDlpPath();
       const infoStr = await new Promise((resolve) => {
         execFile(ytdlp, ["--dump-single-json", "--no-warnings", "--skip-download", url], { timeout: 15000, maxBuffer: 1024 * 1024 * 20 }, (error, stdout) => {
@@ -513,26 +710,26 @@ export async function inspectMediaImages(rawUrl) {
                 qualityLabel: "Full Resolution",
                 url: info.thumbnail,
                 isBest: true,
-                filename: `facebook_${info.id || "photo"}.jpg`
-              }
+                filename: `facebook_${info.id || "photo"}.jpg`,
+              },
             ],
-            note: "Extracted high-resolution Facebook photo asset."
+            note: "Extracted high-resolution Facebook photo asset.",
           };
         }
       }
 
-      // Fallback scrape using mobile and externalhit headers
-      const res = await axios.get(url, {
+      // Strategy 3: facebookexternalhit og:image fallback
+      const extRes = await axios.get(url, {
         headers: {
           "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
           "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         },
         maxRedirects: 5,
-        timeout: 10000
+        timeout: 10000,
       });
-      const ogMatch = res.data.match(/property="og:image"\s+content="([^"]+)"/) || res.data.match(/content="([^"]+)"\s+property="og:image"/);
+      const ogMatch = extRes.data.match(/property="og:image"\s+content="([^"]+)"/) || extRes.data.match(/content="([^"]+)"\s+property="og:image"/);
       if (ogMatch && ogMatch[1]) {
-        const cleanImgUrl = ogMatch[1].replace(/&amp;/g, "&");
+        const cleanImgUrl = unescapeFb(ogMatch[1]);
         return {
           platform: "facebook",
           type: "post",
@@ -548,13 +745,13 @@ export async function inspectMediaImages(rawUrl) {
               qualityLabel: "Full Resolution",
               url: cleanImgUrl,
               isBest: true,
-              filename: "facebook_photo.jpg"
-            }
+              filename: "facebook_photo.jpg",
+            },
           ],
-          note: "Extracted high-resolution Facebook photo asset."
+          note: "Extracted high-resolution Facebook photo asset.",
         };
       }
-      throw new Error("Unable to extract Facebook photo. Please verify the post is from a public page or profile.");
+      throw new Error("Unable to extract Facebook photo. Please verify the post is public.");
     } catch (err) {
       const msg = err.message || "";
       if (msg.includes("404") || msg.includes("400") || msg.includes("login")) {
@@ -650,6 +847,8 @@ export async function proxyImageStream(imageUrl, filename, res, isInline = false
       reqHeaders["Referer"] = "https://www.facebook.com/";
     } else if (lowerUrl.includes("yt3.ggpht.com") || lowerUrl.includes("youtube.com") || lowerUrl.includes("googleusercontent.com")) {
       reqHeaders["Referer"] = "https://www.youtube.com/";
+    } else if (lowerUrl.includes("redd.it") || lowerUrl.includes("reddit.com") || lowerUrl.includes("redditmedia.com")) {
+      reqHeaders["Referer"] = "https://www.reddit.com/";
     }
 
     const response = await axios({

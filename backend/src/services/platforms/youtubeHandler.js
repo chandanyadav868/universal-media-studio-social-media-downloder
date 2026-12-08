@@ -1,4 +1,4 @@
-﻿import fs from "fs";
+import fs from "fs";
 import path from "path";
 import { execFile, spawn } from "child_process";
 import { formatDuration, normalizeYoutubeUrl } from "./baseHandler.js";
@@ -84,48 +84,75 @@ export const youtubeHandler = {
   _getStrategies() {
     const cookiesPath = getCookiesPath();
     const hasCookies = cookiesPath && fs.existsSync(cookiesPath);
+    const proxyUrl = (process.env.YOUTUBE_PROXY_URL || "").trim();
+    const potProviderUrl = (process.env.YOUTUBE_POT_PROVIDER_URL || "").trim();
+
     const ejsArgs = ["--force-ipv4", "--js-runtimes", "deno", "--js-runtimes", "node", "--remote-components", "ejs:github"];
+    if (proxyUrl) {
+      ejsArgs.push("--proxy", proxyUrl);
+    }
+    if (potProviderUrl) {
+      ejsArgs.push("--extractor-args", `youtubepot-bgutilhttp:base_url=${potProviderUrl}`);
+    }
+
     const directCommon = [...ejsArgs];
     const authCommon = hasCookies ? [...ejsArgs, "--cookies", cookiesPath] : [...ejsArgs];
 
     const list = [];
 
-    // 1. Direct / Clean Extraction First (fastest, zero cookie overhead, immune to "page reload required" cookie locks)
-    list.push(
-      {
-        name: "Direct Extraction (Default / VisionOS)",
-        args: [...directCommon],
-      },
-      {
-        name: "Direct Extraction (iOS Client - No Cookies)",
-        args: [...directCommon, "--extractor-args", "youtube:player_client=ios,mweb"],
-      },
-      {
-        name: "Direct Extraction (Android Client)",
-        args: [...directCommon, "--extractor-args", "youtube:player_client=android"],
-      },
-      {
-        name: "Direct Extraction (Web + MWeb Client)",
-        args: [...directCommon, "--extractor-args", "youtube:player_client=web,mweb"],
-      }
-    );
+    // 1. If a residential/WARP proxy or PO-Token provider is configured, try clean Direct/MWeb/iOS first
+    //    Otherwise if cookies.txt exists on a datacenter VPS, prioritize authenticated TV/Web clients before unauth retries
+    if (proxyUrl || potProviderUrl || !hasCookies) {
+      list.push(
+        {
+          name: "Direct Extraction (Default / VisionOS)",
+          args: [...directCommon],
+        },
+        {
+          name: "Direct Extraction (iOS Client - No Cookies)",
+          args: [...directCommon, "--extractor-args", "youtube:player_client=ios,mweb"],
+        },
+        {
+          name: "Direct Extraction (Android Client)",
+          args: [...directCommon, "--extractor-args", "youtube:player_client=android"],
+        },
+        {
+          name: "Direct Extraction (Web + MWeb Client)",
+          args: [...directCommon, "--extractor-args", "youtube:player_client=web,mweb"],
+        }
+      );
+    }
 
-    // 2. Authenticated Strategies (for age-restricted or datacenter-blocked videos; ios is omitted since it rejects cookies)
+    // 2. Authenticated Strategies (for datacenter VPS or age-restricted videos; ios is omitted since it rejects cookies)
     if (hasCookies) {
       list.push(
         {
-          name: "Authenticated Session (Standard Web Client)",
-          args: [...authCommon],
+          name: "Authenticated Session (TV Client)",
+          args: [...authCommon, "--extractor-args", "youtube:player_client=tv"],
         },
         {
           name: "Authenticated Session (Web + MWeb Client)",
           args: [...authCommon, "--extractor-args", "youtube:player_client=web,mweb"],
         },
         {
-          name: "Authenticated Session (TV Client)",
-          args: [...authCommon, "--extractor-args", "youtube:player_client=tv"],
+          name: "Authenticated Session (Standard Web Client)",
+          args: [...authCommon],
         }
       );
+
+      // Final clean cookie-less fallback if cookies were flagged/rotated
+      if (!proxyUrl && !potProviderUrl) {
+        list.push(
+          {
+            name: "Direct Extraction (iOS Client - No Cookies)",
+            args: [...directCommon, "--extractor-args", "youtube:player_client=ios,mweb"],
+          },
+          {
+            name: "Direct Extraction (Android Client)",
+            args: [...directCommon, "--extractor-args", "youtube:player_client=android"],
+          }
+        );
+      }
     }
 
     return list;
@@ -282,11 +309,18 @@ export const youtubeHandler = {
       }
     }
 
-    // Prefer surfacing actionable root-cause errors (bot check / reload / age) over generic format errors
+    // Prefer surfacing authenticated / root-cause errors (bot check / reload / age) clearly
     const primaryError =
+      errors.find((e) => /Authenticated Session.*(?:reload|sign in|bot|age|EJS)/i.test(e)) ||
       errors.find((e) => /reload|sign in|bot|age|EJS/i.test(e)) ||
-      errors[errors.length - 1] ||
+      errors[0] ||
       "unknown error";
+
+    if (/not a bot|Sign in to confirm|page needs to be reloaded/i.test(primaryError) && !process.env.YOUTUBE_PROXY_URL) {
+      throw new Error(
+        `Failed to inspect YouTube video: ${primaryError} — Tip: YouTube blocks datacenter VPS IPs. Set YOUTUBE_PROXY_URL (residential/WARP proxy) or YOUTUBE_POT_PROVIDER_URL in Coolify for permanent bypass.`
+      );
+    }
     throw new Error(`Failed to inspect YouTube video: ${primaryError}`);
   },
 
